@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(JP-Lite LANGUAGES CXX)
+set(QT_ROOT "$ENV{QT_ROOT}" CACHE PATH "Qt 5.15 conda Library")
+set(FFMPEG "$ENV{FFMPEG}" CACHE FILEPATH "Standalone FFmpeg executable")
+add_subdirectory(engine)
+add_subdirectory(labeler)

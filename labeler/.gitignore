@@ -1,0 +1,8 @@
+/build/
+/dist/
+*.wav
+*.ogg
+*.exe
+*.dll
+*.json
+*.list
