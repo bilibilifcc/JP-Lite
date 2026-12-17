@@ -245,6 +245,7 @@ int main(int argc,char** argv) {
             return 0;
         }
         net.role.load(net.index);
+        metric("role");
         Matrix speaker(1,512);
         speaker.data=net.role.speaker;
         std::vector<unsigned char>().swap(net.codes);

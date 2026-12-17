@@ -1,5 +1,35 @@
 #pragma once
 #include <QtCore>
+#include <windows.h>
+#include <bcrypt.h>
+
+// Use Windows CNG's CPU-dispatched SHA-256, streaming the entire file on every
+// launch. Keep the digest and the compatibility check independent of timestamps.
+inline QByteArray fileSha256(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Cannot open shared base file");
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
+        throw std::runtime_error("Cannot open SHA-256 provider");
+    const auto closeAlg = qScopeGuard([&]{ BCryptCloseAlgorithmProvider(alg, 0); });
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0)))
+        throw std::runtime_error("Cannot initialize SHA-256");
+    const auto closeHash = qScopeGuard([&]{ BCryptDestroyHash(hash); });
+    QByteArray buffer(256 * 1024, Qt::Uninitialized);
+    for (;;) {
+        const auto n = file.read(buffer.data(), buffer.size());
+        if (!n) break;
+        if (n < 0 || !BCRYPT_SUCCESS(BCryptHashData(hash,
+                reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(n), 0)))
+            throw std::runtime_error("Cannot hash shared base file");
+    }
+    QByteArray digest(32, Qt::Uninitialized);
+    if (!BCRYPT_SUCCESS(BCryptFinishHash(hash, reinterpret_cast<PUCHAR>(digest.data()), digest.size(), 0)))
+        throw std::runtime_error("Cannot finish SHA-256");
+    return digest.toHex();
+}
 
 // JP-LORA-1 contains only dense F32 pairs, speaker embedding and style bias.
 struct Role {
@@ -23,10 +53,7 @@ struct Role {
         rank=meta["rank"].toString().toInt();
         check(meta["format"]=="JP-LORA-1" && (rank==2||rank==4||rank==8||rank==16),"Unsupported role format or rank");
         auto verify=[&](QString key,QString path){
-            QFile file(path);
-            QCryptographicHash hash(QCryptographicHash::Sha256);
-            check(file.open(QFile::ReadOnly) && hash.addData(&file) &&
-                hash.result().toHex()==meta[key].toString().toLatin1(),"Role and shared base do not match");
+            check(fileSha256(path)==meta[key].toString().toLatin1(),"Role and shared base do not match");
         };
         verify("index","index.txt");verify("vocab","vocab.txt");verify("model","model.bin");
 
