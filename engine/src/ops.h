@@ -102,17 +102,17 @@ __forceinline void each_row(F fn, std::index_sequence<I...>) {
     (fn(std::integral_constant<size_t,I>{}), ...);
 }
 
-// Twelve time steps share each contiguous 16/32-channel half-precision weight vector.
+// MSVC baseline x64 allocates 16 vector registers. Use 12 for accumulated sums.
 // Accumulation stays in float, with no im2col materialization.
 template<int Width>
 VOICE_AVX512 inline void kernel512(const Matrix& x, Matrix& y, const unsigned short* w, const float* bias,
                    int start,int col,int taps,int dilation,int pad) {
-    constexpr int Rows=12;
+    constexpr int Rows=Width==32 ? 6 : 12;
     __m512 lo[Rows],hi[Rows];
-    for(int r=0;r<Rows;r++) {
+    each_row([&](auto r) {
         lo[r]=_mm512_loadu_ps(bias);
         if constexpr(Width==32) hi[r]=_mm512_loadu_ps(bias+16);
-    }
+    },std::make_index_sequence<Rows>{});
     for(int k=0;k<taps;k++) {
         const int pos=start+dilation*k-pad;
         const float* rows[Rows];
@@ -129,10 +129,12 @@ VOICE_AVX512 inline void kernel512(const Matrix& x, Matrix& y, const unsigned sh
             },std::make_index_sequence<Rows>{});
         }
     }
-    for(int r=0;r<Rows && start+r<y.n;r++) {
-        _mm512_storeu_ps(y[start+r]+col,lo[r]);
-        if constexpr(Width==32) _mm512_storeu_ps(y[start+r]+col+16,hi[r]);
-    }
+    each_row([&](auto r) {
+        if (start+int(r)<y.n) {
+            _mm512_storeu_ps(y[start+r]+col,lo[r]);
+            if constexpr(Width==32) _mm512_storeu_ps(y[start+r]+col+16,hi[r]);
+        }
+    },std::make_index_sequence<Rows>{});
 }
 
 VOICE_AVX2 inline float dot256(const float *a,const float *b,int n) {
@@ -162,10 +164,10 @@ VOICE_AVX2 inline void kernel256(const Matrix& x, Matrix& y, const unsigned shor
         for(int t=start;t<start+12 && t<y.n;t+=Rows) {
             auto w=weights;
             __m256 lo[Rows],hi[Rows];
-            for(int r=0;r<Rows;r++) {
+            each_row([&](auto r) {
                 lo[r]=_mm256_loadu_ps(bias+offset);
                 hi[r]=_mm256_loadu_ps(bias+offset+8);
-            }
+            },std::make_index_sequence<Rows>{});
             for(int k=0;k<taps;k++) {
                 int p=t+k*dilation-pad;
                 const float *rows[Rows];
@@ -180,10 +182,12 @@ VOICE_AVX2 inline void kernel256(const Matrix& x, Matrix& y, const unsigned shor
                     },std::make_index_sequence<Rows>{});
                 }
             }
-            for(int r=0;r<Rows && t+r<y.n;r++) {
-                _mm256_storeu_ps(y[t+r]+col+offset,lo[r]);
-                _mm256_storeu_ps(y[t+r]+col+offset+8,hi[r]);
-            }
+            each_row([&](auto r) {
+                if(t+int(r)<y.n) {
+                    _mm256_storeu_ps(y[t+r]+col+offset,lo[r]);
+                    _mm256_storeu_ps(y[t+r]+col+offset+8,hi[r]);
+                }
+            },std::make_index_sequence<Rows>{});
         }
     }
 }
@@ -208,7 +212,12 @@ inline const float *half_table() {
 template<int Width>
 inline void kernel(const Matrix& x, Matrix& y, const unsigned short* w, const float* bias,
                    int start,int col,int taps,int dilation,int pad) {
-    if(active_isa==Isa::AVX512) return kernel512<Width>(x,y,w,bias,start,col,taps,dilation,pad);
+    if(active_isa==Isa::AVX512) {
+        kernel512<Width>(x,y,w,bias,start,col,taps,dilation,pad);
+        if constexpr(Width==32)
+            if(start+6<y.n)kernel512<Width>(x,y,w,bias,start+6,col,taps,dilation,pad);
+        return;
+    }
     if(active_isa==Isa::AVX2) return kernel256<Width>(x,y,w,bias,start,col,taps,dilation,pad);
     const float *lut=half_table();
     int rows=std::min(12,y.n-start);
