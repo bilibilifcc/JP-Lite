@@ -28,8 +28,9 @@ def check(path):
                 assert len(values)>4410 and values.std()>50
                 return values
         broken=folder/'broken.safetensors'
-        save_file(weights,str(broken),metadata={**info,'index':'0'*64})
-        render('mismatch',broken,b'do not match')
+        for key in ('index', 'vocab', 'model'):
+            save_file(weights,str(broken),metadata={**info,key:'0'*64})
+            render('mismatch-'+key,broken,b'do not match')
         save_file({**weights,'speaker':weights['speaker'][:-1]},str(broken),metadata=info)
         render('shape',broken,b'tensor shape')
         a=render('trained',path)

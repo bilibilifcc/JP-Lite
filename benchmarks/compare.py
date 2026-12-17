@@ -28,15 +28,18 @@ def packed_values(folder):
     return count
 
 
-def measure(folder, binaries, text, role=None):
+def measure(folder, binaries, text, role=None, voice=None):
     env = os.environ.copy()
     env.pop("EX_PET_LORA", None)
     if role:
         env["EX_PET_LORA"] = str(role)
+    if voice:
+        # A saved JP-Lite executable can share the current runtime's Qt DLLs.
+        env["PATH"] = str(binaries) + os.pathsep + env.get("PATH", "")
     start = time.perf_counter()
     phones = subprocess.run([binaries / "frontend.exe"], input=text.encode(), cwd=folder,
                             stdout=subprocess.PIPE, check=True, timeout=30, env=env).stdout
-    result = subprocess.run([binaries / "voice.exe", "8", "1.0", "4321"], input=phones,
+    result = subprocess.run([voice or binaries / "voice.exe", "8", "1.0", "4321"], input=phones,
                             cwd=folder, capture_output=True, check=True, timeout=120, env=env)
     wall = time.perf_counter() - start
     pcm = result.stdout
@@ -47,6 +50,7 @@ def measure(folder, binaries, text, role=None):
     bert = float(re.search(r"bert ([\d.e+-]+) s,", log)[1])
     peak = max(map(float, re.findall(r"peak ([\d.]+) MB", log)))
     return dict(zip(FIELDS, (bert, wall, audio, wall / audio, peak)),
+                pcm=hashlib.sha256(pcm).hexdigest(),
                 phones=hashlib.sha256(phones).hexdigest())
 
 
@@ -56,30 +60,39 @@ def main():
     parser.add_argument("role", type=Path, help="Corresponding JP-Lite voice.safetensors")
     parser.add_argument("--runtime", type=Path, default=Path(__file__).resolve().parents[1] / "runtime")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--previous-voice", type=Path,
+                        help="Old JP-Lite voice.exe to test against the same weights and check PCM parity")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     old, new = args.baseline.resolve(), args.runtime.resolve()
-    configs = {"baseline": (old / "voice", old / "bin", None),
-               "lite": (new, new, args.role.resolve())}
+    configs = {"baseline": (old / "voice", old / "bin", None, None),
+               "lite": (new, new, args.role.resolve(), None)}
+    if args.previous_voice:
+        configs["previous"] = (new, new, args.role.resolve(), args.previous_voice.resolve())
     report = {"texts": TEXTS, "threads": 8, "seed": 4321, "systems": {}, "pairs": []}
-    for key, (path, exe, role) in configs.items():
-        cpu = subprocess.check_output([exe / "voice.exe", "--cpu"], cwd=path, timeout=10).decode().strip()
+    for key, (path, exe, role, voice) in configs.items():
+        env = os.environ.copy()
+        env["PATH"] = str(exe) + os.pathsep + env.get("PATH", "")
+        cpu = subprocess.check_output([voice or exe / "voice.exe", "--cpu"], cwd=path,
+                                      env=env, timeout=10).decode().strip()
         report["systems"][key] = dict(cpu=cpu, packed_values=packed_values(path),
                                       model_bytes=(path / "model.bin").stat().st_size,
                                       role_bytes=role.stat().st_size if role else 0)
-        measure(path, exe, "おかえり。", role)
+        measure(path, exe, "おかえり。", role, voice)
     for repeat in range(args.repeats):
         for i, text in enumerate(TEXTS):
             pair = {"repeat": repeat + 1, "text": i + 1}
             order = list(configs)
-            if (repeat + i) % 2:
-                order.reverse()
+            shift = (repeat + i) % len(order)
+            order = order[shift:] + order[:shift]
             for key in order:
-                path, exe, role = configs[key]
-                pair[key] = measure(path, exe, text, role)
-            if pair["baseline"]["phones"] != pair["lite"]["phones"]:
+                path, exe, role, voice = configs[key]
+                pair[key] = measure(path, exe, text, role, voice)
+            if len({pair[key]["phones"] for key in configs}) != 1:
                 raise ValueError("Different frontend output")
+            if args.previous_voice and pair["previous"]["pcm"] != pair["lite"]["pcm"]:
+                raise ValueError(f"JP-Lite PCM changed for text {i+1} on repeat {repeat+1}")
             report["pairs"].append(pair)
     for key in configs:
         rows = [p[key] for p in report["pairs"]]
