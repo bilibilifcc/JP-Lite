@@ -239,25 +239,35 @@ inline void kernel(const Matrix& x, Matrix& y, const unsigned short* w, const fl
 }
 
 struct Network : Weights {
-    Matrix conv(const Matrix& x,const string& name,int dilation=1,int stride=1) {
+    // Keep the original call boundary: with /fp:fast, inlining the small wrapper
+    // changes floating-point contraction in callers and can shift PCM by one LSB.
+    __declspec(noinline) Matrix conv(const Matrix& x,const string& name,int dilation=1,int stride=1) {
+        Matrix y(0,0);
+        convInto(x,y,name,dilation,stride);
+        return y;
+    }
+
+    // A separate destination allows the decoder to reuse its large frame buffers.
+    void convInto(const Matrix& x,Matrix& y,const string& name,int dilation=1,int stride=1) {
         auto e=index.at(name+".weight");
         auto bias=name=="enc_p.style_proj"?role.style:get(name+".bias");
-        if (e.in!=x.c || e.out!=int(bias.size())*stride) throw std::runtime_error("shape "+name);
+        if (&x==&y || e.in!=x.c || e.out!=int(bias.size())*stride) throw std::runtime_error("shape "+name);
+        int extra=stride>1 && e.kernel>0 && e.kernel%2==0;
+        y.n=x.n+extra;
+        y.c=e.out;
+        y.data.resize(size_t(y.n)*y.c);
         if(!e.kernel) {
             auto weight=get(name+".weight");
-            Matrix y(x.n,e.out);
             if(x.c%16) throw std::runtime_error("width "+name);
             for(int i=0;i<x.n;i++) for(int j=0;j<e.out;j++)
                 y[i][j]=dot(x[i],weight.data()+j*x.c,x.c)+bias[j];
-            return y;
+            return;
         }
         size_t count=size_t(e.out)*e.in*e.kernel;
         if (count>tile.size() || x.c>4096) throw std::runtime_error("weight tile "+name);
         if(e.format==4) packed(e.offset,count);
         else read(e.offset,tile.data(),count*2);
-        int extra=stride>1 && e.kernel%2==0;
         int padding=(e.kernel/2)*dilation;
-        Matrix y(x.n+extra,e.out);
         int width=std::min(32,e.out);
         if (int(bias.size()) < width) {
             auto phase=bias;
@@ -296,7 +306,6 @@ struct Network : Weights {
             if(extra) std::memmove(y[0],y[0]+e.out/2,size_t(y.n)*y.c*4);
             y.data.resize(size_t(y.n)*y.c);
         }
-        return y;
     }
 
     void norm(Matrix& x,const string& key,bool bert=false) {
